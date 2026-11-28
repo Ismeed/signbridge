@@ -73,10 +73,16 @@ class PersonDetectorService {
       // Dynamic import to avoid SSR issues
       const { FilesetResolver, ObjectDetector } = await import('@mediapipe/tasks-vision');
 
-      // Try local WASM path first, fallback to CDN
+      // Try local SIMD WASM path first, fallback to CDN for non-SIMD or missing files
+      const simdSupported =
+        typeof FilesetResolver.isSimdSupported === 'function'
+          ? await FilesetResolver.isSimdSupported().catch(() => true)
+          : true;
       let vision;
       try {
-        vision = await FilesetResolver.forVisionTasks(LOCAL_WASM_PATH);
+        vision = await FilesetResolver.forVisionTasks(
+          simdSupported ? LOCAL_WASM_PATH : CDN_WASM_PATH
+        );
       } catch {
         vision = await FilesetResolver.forVisionTasks(CDN_WASM_PATH);
       }

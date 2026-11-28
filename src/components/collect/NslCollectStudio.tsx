@@ -24,7 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { CameraViewport } from '@/components/ui/CameraViewport';
-import type { TrackingFrame } from '@/lib/neuralVision';
+import { neuralVision, type TrackingFrame } from '@/lib/neuralVision';
 import {
   evaluateSequenceQuality,
   extractNslFrameFeatures,
@@ -131,7 +131,7 @@ export function NslCollectStudio({ standalone = false }: NslCollectStudioProps) 
   const [selectedLabelId, setSelectedLabelId] = useState<string>('greeting');
   const [showAddLabel, setShowAddLabel] = useState<boolean>(false);
   const [cameraActive, setCameraActive] = useState<boolean>(false);
-  const [trackerReady, setTrackerReady] = useState<boolean>(false);
+  const [trackerReady, setTrackerReady] = useState<boolean>(() => neuralVision.isReady());
   const [captureDurationMs, setCaptureDurationMs] = useState<number>(DEFAULT_CAPTURE_DURATION_MS);
   const [capturePhase, setCapturePhase] = useState<CapturePhase>('idle');
   const [captureExtending, setCaptureExtending] = useState<boolean>(false);

@@ -405,6 +405,59 @@ export function trimActiveNslFrames(
   return vectors.slice(start, end);
 }
 
+/**
+ * Isolates the most recent contiguous active signing segment from a live sliding window,
+ * bridging brief micro-dropouts (`maxBridgeGapFrames`) while cutting cleanly at real pauses
+ * so a previous sign never bleeds into the current sign.
+ */
+export function extractLatestActiveNslSegment(
+  vectors: number[][],
+  minKeepFrames = NSL_MIN_RAW_FRAMES,
+  maxBridgeGapFrames = 3
+): number[][] {
+  if (vectors.length <= minKeepFrames) {
+    return vectors;
+  }
+
+  const isActive = vectors.map((v) => isFrameSigningActive(v));
+  let lastActive = -1;
+  for (let i = vectors.length - 1; i >= 0; i--) {
+    if (isActive[i]) {
+      lastActive = i;
+      break;
+    }
+  }
+
+  if (lastActive === -1) {
+    return trimActiveNslFrames(vectors, minKeepFrames);
+  }
+
+  let firstActive = lastActive;
+  let consecutiveInactive = 0;
+  for (let i = lastActive - 1; i >= 0; i--) {
+    if (isActive[i]) {
+      firstActive = i;
+      consecutiveInactive = 0;
+    } else {
+      consecutiveInactive += 1;
+      if (consecutiveInactive > maxBridgeGapFrames) {
+        break;
+      }
+    }
+  }
+
+  let start = Math.max(0, firstActive - 2);
+  let end = Math.min(vectors.length, lastActive + 2);
+
+  while (end - start < minKeepFrames) {
+    if (start > 0) start -= 1;
+    if (end - start < minKeepFrames && end < vectors.length) end += 1;
+    if (start === 0 && end === vectors.length) break;
+  }
+
+  return vectors.slice(start, end);
+}
+
 function copyMirroredHandSlice(out: number[], dstOffset: number, src: number[], srcOffset: number): void {
   const present = (src[srcOffset] ?? 0) >= 0.5 ? 1 : 0;
   out[dstOffset] = present;

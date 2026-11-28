@@ -3,7 +3,10 @@
 /**
  * SignBridge AI - High-Performance Neural Vision Tracking Engine
  * Powered by Google MediaPipe Tasks Vision (Pose & Hand Landmarkers)
- * Runs 100% locally on WebGL GPU via WebAssembly (Zero latency, 100% Privacy)
+ * Runs 100% locally on WebGL GPU / WASM (Zero latency, 100% Privacy)
+ *
+ * Includes One-Euro adaptive landmark smoothing, temporally consistent hand-identity
+ * tracking, short motion-blur dropout persistence, and adaptive inference pacing.
  */
 
 export interface NormalizedPoint {
@@ -27,6 +30,7 @@ export interface TrackingFrame {
   fps: number;
   trackerReady?: boolean;
   isNewVideoFrame?: boolean;
+  delegate?: 'GPU' | 'CPU';
 }
 
 // MediaPipe connections for standard 21-point hand skeleton
@@ -76,6 +80,169 @@ export const UPPER_BODY_CONNECTIONS: [number, number][] = [
   [23, 24],
 ];
 
+const LOCAL_WASM_PATH = '/mediapipe/wasm';
+const CDN_WASM_PATH = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.1.0/wasm';
+
+const HAND_HOLD_MS = 140;
+const POSE_HOLD_MS = 220;
+const HAND_CONTINUITY_MS = 280;
+
+/**
+ * Adaptive 1D One-Euro filter (Casiez et al.):
+ * Suppresses high-frequency webcam/landmark jitter while staying responsive during fast strokes.
+ */
+class OneEuro1D {
+  private prevX = 0;
+  private prevDx = 0;
+  private initialized = false;
+
+  reset(): void {
+    this.initialized = false;
+    this.prevX = 0;
+    this.prevDx = 0;
+  }
+
+  private alpha(cutoff: number, dtSec: number): number {
+    const tau = 1 / (2 * Math.PI * cutoff);
+    return 1 / (1 + tau / dtSec);
+  }
+
+  filter(x: number, dtSec: number, minCutoff: number, beta: number, dCutoff = 1.0): number {
+    if (!this.initialized || dtSec <= 0 || dtSec > 0.35) {
+      this.prevX = x;
+      this.prevDx = 0;
+      this.initialized = true;
+      return x;
+    }
+
+    const dx = (x - this.prevX) / dtSec;
+    const aD = this.alpha(dCutoff, dtSec);
+    const edx = aD * dx + (1 - aD) * this.prevDx;
+    const cutoff = minCutoff + beta * Math.abs(edx);
+    const aX = this.alpha(cutoff, dtSec);
+    const filtered = aX * x + (1 - aX) * this.prevX;
+
+    this.prevX = filtered;
+    this.prevDx = edx;
+    return filtered;
+  }
+}
+
+class LandmarkArraySmoother {
+  private filtersX: OneEuro1D[] = [];
+  private filtersY: OneEuro1D[] = [];
+  private filtersZ: OneEuro1D[] = [];
+  private lastTimestamp = -1;
+
+  constructor(
+    private readonly minCutoff: number,
+    private readonly beta: number
+  ) {}
+
+  reset(): void {
+    this.lastTimestamp = -1;
+    for (let i = 0; i < this.filtersX.length; i++) {
+      this.filtersX[i].reset();
+      this.filtersY[i].reset();
+      this.filtersZ[i].reset();
+    }
+  }
+
+  smooth(points: NormalizedPoint[], timestampMs: number): NormalizedPoint[] {
+    if (points.length === 0) {
+      this.reset();
+      return [];
+    }
+
+    const dtSec =
+      this.lastTimestamp >= 0 ? (timestampMs - this.lastTimestamp) / 1000 : 1 / 30;
+    this.lastTimestamp = timestampMs;
+
+    if (this.filtersX.length !== points.length) {
+      this.filtersX = Array.from({ length: points.length }, () => new OneEuro1D());
+      this.filtersY = Array.from({ length: points.length }, () => new OneEuro1D());
+      this.filtersZ = Array.from({ length: points.length }, () => new OneEuro1D());
+    }
+
+    const out = new Array<NormalizedPoint>(points.length);
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i];
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) {
+        out[i] = p;
+        continue;
+      }
+      const fx = this.filtersX[i].filter(p.x, dtSec, this.minCutoff, this.beta);
+      const fy = this.filtersY[i].filter(p.y, dtSec, this.minCutoff, this.beta);
+      const fz =
+        typeof p.z === 'number' && Number.isFinite(p.z)
+          ? this.filtersZ[i].filter(p.z, dtSec, this.minCutoff, this.beta)
+          : p.z;
+      out[i] = {
+        x: fx,
+        y: fy,
+        z: fz,
+        visibility: p.visibility,
+      };
+    }
+
+    return out;
+  }
+}
+
+function buildFaceSummary(poseLandmarks: NormalizedPoint[]): {
+  faceLandmarks: NormalizedPoint[];
+  faceBox: { x: number; y: number; width: number; height: number } | null;
+  headTiltAngle: number;
+} {
+  const facePoints = poseLandmarks.slice(0, 11);
+  if (facePoints.length === 0) {
+    return { faceLandmarks: [], faceBox: null, headTiltAngle: 0 };
+  }
+
+  let minX = 1;
+  let maxX = 0;
+  let minY = 1;
+  let maxY = 0;
+  let validCount = 0;
+
+  for (const p of facePoints) {
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+    if ((p.visibility ?? 1) < 0.2) continue;
+    validCount += 1;
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+
+  if (validCount < 2) {
+    return { faceLandmarks: facePoints, faceBox: null, headTiltAngle: 0 };
+  }
+
+  const width = Math.max(0.12, (maxX - minX) * 1.55);
+  const height = Math.max(0.16, (maxY - minY) * 1.7);
+  const centerX = (minX + maxX) / 2;
+  const centerY = (minY + maxY) / 2;
+
+  const faceBox = {
+    x: Math.max(0, centerX - width / 2),
+    y: Math.max(0, centerY - height / 2),
+    width: Math.min(1, width),
+    height: Math.min(1, height),
+  };
+
+  let headTiltAngle = 0;
+  const leftEar = poseLandmarks[7];
+  const rightEar = poseLandmarks[8];
+  if (leftEar && rightEar && Number.isFinite(leftEar.x) && Number.isFinite(rightEar.x)) {
+    const dy = rightEar.y - leftEar.y;
+    const dx = rightEar.x - leftEar.x;
+    headTiltAngle = Math.round((Math.atan2(dy, dx) * 180) / Math.PI);
+  }
+
+  return { faceLandmarks: facePoints, faceBox, headTiltAngle };
+}
+
 class NeuralVisionService {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private poseLandmarker: any = null;
@@ -83,15 +250,51 @@ class NeuralVisionService {
   private handLandmarker: any = null;
   private initPromise: Promise<boolean> | null = null;
   private isLoaded = false;
-  private frameCount = 0;
-  private currentFps = 60;
-  private fpsTimer = 0;
+  private activeDelegate: 'GPU' | 'CPU' = 'GPU';
+
+  // Tracking FPS & adaptive main-thread pacing
+  private processedFrameCount = 0;
+  private currentTrackingFps = 0;
+  private fpsWindowStart = 0;
   private lastVideoTime = -1;
+  private lastInferenceTimestamp = 0;
+  private lastInferenceWallMs = 0;
+  private emaInferenceMs = 16;
+  private lastPoseRunMs = 0;
   private lastProcessedFrame: TrackingFrame | null = null;
 
-  // Kinetic trail histories for motion visualization
-  private leftHandTrail: NormalizedPoint[] = [];
-  private rightHandTrail: NormalizedPoint[] = [];
+  // Adaptive smoothers & temporal continuity state
+  private poseSmoother = new LandmarkArraySmoother(1.6, 0.04);
+  private leftHandSmoother = new LandmarkArraySmoother(2.4, 0.09);
+  private rightHandSmoother = new LandmarkArraySmoother(2.4, 0.09);
+
+  private lastPoseLandmarks: NormalizedPoint[] = [];
+  private lastPoseSeenMs = -Infinity;
+  private lastLeftHand: NormalizedPoint[] | null = null;
+  private lastLeftSeenMs = -Infinity;
+  private lastRightHand: NormalizedPoint[] | null = null;
+  private lastRightSeenMs = -Infinity;
+
+  public resetTracking(): void {
+    this.processedFrameCount = 0;
+    this.currentTrackingFps = 0;
+    this.fpsWindowStart = 0;
+    this.lastVideoTime = -1;
+    this.lastInferenceWallMs = 0;
+    this.lastPoseRunMs = 0;
+    this.lastProcessedFrame = null;
+
+    this.poseSmoother.reset();
+    this.leftHandSmoother.reset();
+    this.rightHandSmoother.reset();
+
+    this.lastPoseLandmarks = [];
+    this.lastPoseSeenMs = -Infinity;
+    this.lastLeftHand = null;
+    this.lastLeftSeenMs = -Infinity;
+    this.lastRightHand = null;
+    this.lastRightSeenMs = -Infinity;
+  }
 
   public async init(): Promise<boolean> {
     if (this.isLoaded) return true;
@@ -104,63 +307,84 @@ class NeuralVisionService {
           '@mediapipe/tasks-vision'
         );
 
-        let vision;
-        try {
-          vision = await FilesetResolver.forVisionTasks('/mediapipe/wasm');
-        } catch {
-          vision = await FilesetResolver.forVisionTasks(
-            'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.1.0/wasm'
-          );
-        }
+        // Local public/mediapipe/wasm bundles the SIMD WASM binary; non-SIMD browsers fall back to CDN.
+        const simdSupported =
+          typeof FilesetResolver.isSimdSupported === 'function'
+            ? await FilesetResolver.isSimdSupported().catch(() => true)
+            : true;
 
-        const createWithDelegateFallback = async <T>(
-          createFn: (opts: Record<string, unknown>) => Promise<T>,
-          localPath: string,
-          cdnPath: string,
+        const wasmCandidates = simdSupported
+          ? [LOCAL_WASM_PATH, CDN_WASM_PATH]
+          : [CDN_WASM_PATH];
+
+        const createLandmarkerWithFallback = async <T>(
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          createFn: (vision: any, opts: Record<string, unknown>) => Promise<T>,
+          localModelPath: string,
+          cdnModelPath: string,
           extraOptions: Record<string, unknown>
-        ): Promise<T> => {
-          for (const delegate of ['GPU', 'CPU'] as const) {
+        ): Promise<{ instance: T; delegate: 'GPU' | 'CPU' }> => {
+          let lastError: unknown = null;
+
+          for (const wasmBase of wasmCandidates) {
+            let vision;
             try {
-              return await createFn({
-                baseOptions: { modelAssetPath: localPath, delegate },
-                runningMode: 'VIDEO',
-                ...extraOptions,
-              });
-            } catch {
-              // Retry CPU delegate locally before falling back to CDN
+              vision = await FilesetResolver.forVisionTasks(wasmBase);
+            } catch (err) {
+              lastError = err;
+              continue;
+            }
+
+            const modelPaths = [localModelPath, cdnModelPath];
+            const delegates: Array<'GPU' | 'CPU'> = ['GPU', 'CPU'];
+
+            for (const modelPath of modelPaths) {
+              for (const delegate of delegates) {
+                try {
+                  const instance = await createFn(vision, {
+                    baseOptions: { modelAssetPath: modelPath, delegate },
+                    runningMode: 'VIDEO',
+                    ...extraOptions,
+                  });
+                  return { instance, delegate };
+                } catch (err) {
+                  lastError = err;
+                }
+              }
             }
           }
-          return createFn({
-            baseOptions: { modelAssetPath: cdnPath },
-            runningMode: 'VIDEO',
-            ...extraOptions,
-          });
+
+          throw lastError ?? new Error('Unable to initialize MediaPipe vision task.');
         };
 
-        this.poseLandmarker = await createWithDelegateFallback(
-          (opts) => PoseLandmarker.createFromOptions(vision, opts),
+        const poseCreated = await createLandmarkerWithFallback(
+          (vision, opts) => PoseLandmarker.createFromOptions(vision, opts),
           '/mediapipe/models/pose_landmarker_lite.task',
           'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',
           {
             numPoses: 1,
-            minPoseDetectionConfidence: 0.45,
-            minPosePresenceConfidence: 0.45,
-            minTrackingConfidence: 0.45,
+            minPoseDetectionConfidence: 0.35,
+            minPosePresenceConfidence: 0.35,
+            minTrackingConfidence: 0.3,
           }
         );
 
-        this.handLandmarker = await createWithDelegateFallback(
-          (opts) => HandLandmarker.createFromOptions(vision, opts),
+        const handCreated = await createLandmarkerWithFallback(
+          (vision, opts) => HandLandmarker.createFromOptions(vision, opts),
           '/mediapipe/models/hand_landmarker.task',
           'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
           {
             numHands: 2,
-            minHandDetectionConfidence: 0.45,
-            minHandPresenceConfidence: 0.45,
-            minTrackingConfidence: 0.45,
+            minHandDetectionConfidence: 0.35,
+            minHandPresenceConfidence: 0.3,
+            minTrackingConfidence: 0.28,
           }
         );
 
+        this.poseLandmarker = poseCreated.instance;
+        this.handLandmarker = handCreated.instance;
+        this.activeDelegate =
+          poseCreated.delegate === 'GPU' && handCreated.delegate === 'GPU' ? 'GPU' : 'CPU';
         this.isLoaded = true;
         return true;
       } catch (error) {
@@ -180,25 +404,81 @@ class NeuralVisionService {
     return this.isLoaded && (this.poseLandmarker !== null || this.handLandmarker !== null);
   }
 
-  private lastInferenceTimestamp = 0;
+  private getHandednessPrior(
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    handResult: any,
+    idx: number,
+    handPoints: NormalizedPoint[]
+  ): { side: 'left' | 'right'; confidence: number } {
+    // MediaPipe HandLandmarker assumes selfie-mirrored input; on raw unmirrored <video>,
+    // category 'Right' corresponds to the subject's anatomical left hand (pose[15]).
+    const entry = handResult?.handedness?.[idx]?.[0] ?? handResult?.handednesses?.[idx]?.[0];
+    const rawCat: string | undefined = entry?.categoryName;
+    const score = typeof entry?.score === 'number' ? entry.score : 0.65;
 
-  /**
-   * Process a single video frame and extract head, face, and hand landmarks
-   */
-  public processVideoFrame(
-    video: HTMLVideoElement,
-    timestamp: number
-  ): TrackingFrame {
-    // Calculate live FPS
-    this.frameCount++;
-    if (timestamp - this.fpsTimer > 1000) {
-      this.currentFps = Math.round((this.frameCount * 1000) / (timestamp - this.fpsTimer));
-      this.frameCount = 0;
-      this.fpsTimer = timestamp;
+    if (rawCat === 'Right') {
+      return { side: 'left', confidence: score };
+    }
+    if (rawCat === 'Left') {
+      return { side: 'right', confidence: score };
+    }
+    return {
+      side: (handPoints[0]?.x ?? 0.5) >= 0.5 ? 'left' : 'right',
+      confidence: 0.55,
+    };
+  }
+
+  private computeSideAssignmentCost(
+    side: 'left' | 'right',
+    handPoints: NormalizedPoint[],
+    prior: { side: 'left' | 'right'; confidence: number },
+    poseLandmarks: NormalizedPoint[],
+    timestampMs: number
+  ): number {
+    const wrist = handPoints[0];
+    if (!wrist || !Number.isFinite(wrist.x) || !Number.isFinite(wrist.y)) {
+      return prior.side === side ? 0 : 1;
     }
 
+    let cost = 0;
+
+    // 1. Temporal wrist continuity (strongest protection against mid-sign left/right flips)
+    const prevHand = side === 'left' ? this.lastLeftHand : this.lastRightHand;
+    const prevSeenMs = side === 'left' ? this.lastLeftSeenMs : this.lastRightSeenMs;
+    const prevAge = timestampMs - prevSeenMs;
+    if (prevHand?.[0] && prevAge >= 0 && prevAge <= HAND_CONTINUITY_MS) {
+      const decay = 1 - prevAge / (HAND_CONTINUITY_MS * 1.4);
+      const temporalDist = Math.hypot(wrist.x - prevHand[0].x, wrist.y - prevHand[0].y);
+      cost += temporalDist * 1.8 * decay;
+    } else {
+      // Mild penalty for jumping to an inactive side when the other side is freshly tracked
+      cost += 0.14;
+    }
+
+    // 2. Anatomical pose wrist proximity (pose[15] = left wrist, pose[16] = right wrist)
+    const poseWrist = poseLandmarks[side === 'left' ? 15 : 16];
+    if (
+      poseWrist &&
+      Number.isFinite(poseWrist.x) &&
+      Number.isFinite(poseWrist.y) &&
+      (poseWrist.visibility ?? 1) >= 0.25
+    ) {
+      cost += Math.hypot(wrist.x - poseWrist.x, wrist.y - poseWrist.y) * 0.9;
+    }
+
+    // 3. MediaPipe handedness prior weighted by its confidence margin
+    const priorMargin = Math.max(0, prior.confidence - 0.5);
+    cost += prior.side === side ? -priorMargin * 0.55 : priorMargin * 0.55;
+
+    return cost;
+  }
+
+  /**
+   * Process a single video frame and extract smoothed head, pose, and hand landmarks.
+   */
+  public processVideoFrame(video: HTMLVideoElement, timestamp: number): TrackingFrame {
     const ready = this.isReady();
-    const frameResult: TrackingFrame = {
+    const emptyFrame: TrackingFrame = {
       timestamp,
       faceBox: null,
       faceLandmarks: [],
@@ -209,9 +489,10 @@ class NeuralVisionService {
       isPersonTracked: false,
       isSigningActive: false,
       confidence: 0,
-      fps: this.currentFps || 60,
+      fps: this.currentTrackingFps,
       trackerReady: ready,
       isNewVideoFrame: false,
+      delegate: this.activeDelegate,
     };
 
     if (
@@ -220,11 +501,10 @@ class NeuralVisionService {
       video.videoWidth === 0 ||
       video.videoHeight === 0
     ) {
-      this.lastProcessedFrame = null;
-      return frameResult;
+      return emptyFrame;
     }
 
-    // Reuse cached tracking landmarks between hardware camera ticks to halve WebGL/WASM load.
+    // Reuse cached landmarks between hardware camera ticks to avoid redundant WASM/WebGL runs.
     if (
       video.currentTime > 0 &&
       video.currentTime === this.lastVideoTime &&
@@ -233,179 +513,224 @@ class NeuralVisionService {
       return {
         ...this.lastProcessedFrame,
         timestamp,
-        fps: this.currentFps || 60,
+        fps: this.currentTrackingFps,
         trackerReady: true,
         isNewVideoFrame: false,
+        delegate: this.activeDelegate,
       };
     }
 
-    // MediaPipe requires strictly monotonically increasing timestamps
+    // Adaptive main-thread duty-cycle guard on slow/CPU devices so UI interactions never freeze.
+    const nowWall = typeof performance !== 'undefined' ? performance.now() : timestamp;
+    const minCooldownMs =
+      this.emaInferenceMs > 26 ? Math.min(48, this.emaInferenceMs * 0.42) : 0;
+    if (
+      minCooldownMs > 0 &&
+      this.lastProcessedFrame &&
+      nowWall - this.lastInferenceWallMs < minCooldownMs
+    ) {
+      return {
+        ...this.lastProcessedFrame,
+        timestamp,
+        fps: this.currentTrackingFps,
+        trackerReady: true,
+        isNewVideoFrame: false,
+        delegate: this.activeDelegate,
+      };
+    }
+
+    // MediaPipe VIDEO mode requires strictly monotonically increasing timestamps
     const safeTimestamp = Math.max(timestamp, this.lastInferenceTimestamp + 1);
     this.lastInferenceTimestamp = safeTimestamp;
-    frameResult.isNewVideoFrame = true;
+
+    const frameResult: TrackingFrame = {
+      ...emptyFrame,
+      timestamp: safeTimestamp,
+      trackerReady: true,
+      isNewVideoFrame: true,
+    };
+
+    const tStart = nowWall;
+    let inferenceSucceeded = false;
 
     try {
-      // 1. Process Pose (Face + Upper Body)
-      if (this.poseLandmarker) {
+      // 1. Process Upper-Body Pose (adaptively decimate to every 2nd tick only on slow devices when pose is fresh)
+      const poseAge = safeTimestamp - this.lastPoseSeenMs;
+      const shouldDecimatePose =
+        this.emaInferenceMs > 26 &&
+        this.lastPoseLandmarks.length > 0 &&
+        poseAge >= 0 &&
+        poseAge <= 110 &&
+        safeTimestamp - this.lastPoseRunMs < 95;
+
+      let rawPose: NormalizedPoint[] | null = null;
+      if (this.poseLandmarker && !shouldDecimatePose) {
+        this.lastPoseRunMs = safeTimestamp;
         const poseResult = this.poseLandmarker.detectForVideo(video, safeTimestamp);
         if (poseResult?.landmarks?.length > 0) {
-          const landmarks = poseResult.landmarks[0];
-          frameResult.poseLandmarks = landmarks;
-          frameResult.isPersonTracked = true;
-
-          // Landmarks 0 to 10 are face keypoints (Nose: 0, Eyes: 1-6, Ears: 7-8, Mouth: 9-10)
-          const facePoints = landmarks.slice(0, 11);
-          frameResult.faceLandmarks = facePoints;
-
-          // Calculate Face Bounding Box & Head Angle
-          if (facePoints.length > 0) {
-            let minX = 1,
-              maxX = 0,
-              minY = 1,
-              maxY = 0;
-            facePoints.forEach((p: NormalizedPoint) => {
-              if (p.x < minX) minX = p.x;
-              if (p.x > maxX) maxX = p.x;
-              if (p.y < minY) minY = p.y;
-              if (p.y > maxY) maxY = p.y;
-            });
-
-            // Add head margin around face landmarks
-            const width = Math.max(0.12, (maxX - minX) * 1.55);
-            const height = Math.max(0.16, (maxY - minY) * 1.7);
-            const centerX = (minX + maxX) / 2;
-            const centerY = (minY + maxY) / 2;
-
-            frameResult.faceBox = {
-              x: Math.max(0, centerX - width / 2),
-              y: Math.max(0, centerY - height / 2),
-              width: Math.min(1, width),
-              height: Math.min(1, height),
-            };
-
-            // Calculate Head Tilt angle from left ear (7) and right ear (8)
-            const leftEar = landmarks[7];
-            const rightEar = landmarks[8];
-            if (leftEar && rightEar) {
-              const dy = rightEar.y - leftEar.y;
-              const dx = rightEar.x - leftEar.x;
-              frameResult.headTiltAngle = Math.round((Math.atan2(dy, dx) * 180) / Math.PI);
-            }
-          }
-
-          frameResult.confidence = 0.94;
+          rawPose = poseResult.landmarks[0];
         }
       }
 
-      // 2. Process High-Precision Hands (21 3D joints per hand)
+      if (rawPose && rawPose.length > 0) {
+        const smoothedPose = this.poseSmoother.smooth(rawPose, safeTimestamp);
+        this.lastPoseLandmarks = smoothedPose;
+        this.lastPoseSeenMs = safeTimestamp;
+        frameResult.poseLandmarks = smoothedPose;
+        frameResult.isPersonTracked = true;
+        frameResult.confidence = 0.94;
+      } else if (
+        this.lastPoseLandmarks.length > 0 &&
+        safeTimestamp - this.lastPoseSeenMs <= POSE_HOLD_MS
+      ) {
+        // Hold smoothly across decimated ticks or transient 1-3 frame pose dropouts
+        frameResult.poseLandmarks = this.lastPoseLandmarks;
+        frameResult.isPersonTracked = true;
+        frameResult.confidence = shouldDecimatePose ? 0.92 : 0.84;
+      } else {
+        this.lastPoseLandmarks = [];
+        this.poseSmoother.reset();
+      }
+
+      if (frameResult.poseLandmarks.length > 0) {
+        const face = buildFaceSummary(frameResult.poseLandmarks);
+        frameResult.faceLandmarks = face.faceLandmarks;
+        frameResult.faceBox = face.faceBox;
+        frameResult.headTiltAngle = face.headTiltAngle;
+      }
+
+      // 2. Process High-Precision Hands (21 3D joints per hand, always full rate)
+      let detectedLeft: NormalizedPoint[] | null = null;
+      let detectedRight: NormalizedPoint[] | null = null;
+
       if (this.handLandmarker) {
         const handResult = this.handLandmarker.detectForVideo(video, safeTimestamp);
         const detectedHands: NormalizedPoint[][] = handResult?.landmarks ?? [];
-        if (detectedHands.length > 0) {
-          frameResult.isSigningActive = true;
 
-          const poseLeftWrist = frameResult.poseLandmarks[15];
-          const poseRightWrist = frameResult.poseLandmarks[16];
-          const hasLeftWrist = Boolean(
-            poseLeftWrist &&
-              Number.isFinite(poseLeftWrist.x) &&
-              Number.isFinite(poseLeftWrist.y) &&
-              (poseLeftWrist.visibility ?? 1) >= 0.25
+        if (detectedHands.length === 1) {
+          const h0 = detectedHands[0];
+          const prior0 = this.getHandednessPrior(handResult, 0, h0);
+          const costL = this.computeSideAssignmentCost(
+            'left',
+            h0,
+            prior0,
+            frameResult.poseLandmarks,
+            safeTimestamp
           );
-          const hasRightWrist = Boolean(
-            poseRightWrist &&
-              Number.isFinite(poseRightWrist.x) &&
-              Number.isFinite(poseRightWrist.y) &&
-              (poseRightWrist.visibility ?? 1) >= 0.25
+          const costR = this.computeSideAssignmentCost(
+            'right',
+            h0,
+            prior0,
+            frameResult.poseLandmarks,
+            safeTimestamp
           );
-
-          const inferSide = (handPoints: NormalizedPoint[], idx: number): 'left' | 'right' => {
-            // MediaPipe HandLandmarker assumes selfie-mirrored input; on raw unmirrored <video>,
-            // category 'Right' corresponds to the subject's anatomical left hand (pose[15]).
-            const rawCat =
-              handResult.handedness?.[idx]?.[0]?.categoryName ??
-              handResult.handednesses?.[idx]?.[0]?.categoryName;
-            const fallback: 'left' | 'right' =
-              rawCat === 'Right'
-                ? 'left'
-                : rawCat === 'Left'
-                ? 'right'
-                : (handPoints[0]?.x ?? 0.5) >= 0.5
-                ? 'left'
-                : 'right';
-
-            if (hasLeftWrist && hasRightWrist && handPoints[0]) {
-              const dLeft = Math.hypot(
-                handPoints[0].x - poseLeftWrist.x,
-                handPoints[0].y - poseLeftWrist.y
-              );
-              const dRight = Math.hypot(
-                handPoints[0].x - poseRightWrist.x,
-                handPoints[0].y - poseRightWrist.y
-              );
-              if (Math.abs(dLeft - dRight) > 0.04) {
-                return dLeft < dRight ? 'left' : 'right';
-              }
-            }
-            return fallback;
-          };
-
-          const assignHand = (side: 'left' | 'right', handPoints: NormalizedPoint[]) => {
-            if (side === 'left') {
-              frameResult.leftHandLandmarks = handPoints;
-              if (handPoints[8]) {
-                this.leftHandTrail.push(handPoints[8]);
-                if (this.leftHandTrail.length > 8) this.leftHandTrail.shift();
-              }
-            } else {
-              frameResult.rightHandLandmarks = handPoints;
-              if (handPoints[8]) {
-                this.rightHandTrail.push(handPoints[8]);
-                if (this.rightHandTrail.length > 8) this.rightHandTrail.shift();
-              }
-            }
-          };
-
-          if (detectedHands.length === 1) {
-            assignHand(inferSide(detectedHands[0], 0), detectedHands[0]);
+          if (costL <= costR) {
+            detectedLeft = h0;
           } else {
-            const h0 = detectedHands[0];
-            const h1 = detectedHands[1];
-            let h0Side: 'left' | 'right' | null = null;
+            detectedRight = h0;
+          }
+        } else if (detectedHands.length >= 2) {
+          const h0 = detectedHands[0];
+          const h1 = detectedHands[1];
+          const prior0 = this.getHandednessPrior(handResult, 0, h0);
+          const prior1 = this.getHandednessPrior(handResult, 1, h1);
 
-            if (hasLeftWrist && hasRightWrist && h0[0] && h1[0]) {
-              const costH0Left =
-                Math.hypot(h0[0].x - poseLeftWrist.x, h0[0].y - poseLeftWrist.y) +
-                Math.hypot(h1[0].x - poseRightWrist.x, h1[0].y - poseRightWrist.y);
-              const costH0Right =
-                Math.hypot(h0[0].x - poseRightWrist.x, h0[0].y - poseRightWrist.y) +
-                Math.hypot(h1[0].x - poseLeftWrist.x, h1[0].y - poseLeftWrist.y);
-              if (Math.abs(costH0Left - costH0Right) > 0.02) {
-                h0Side = costH0Left <= costH0Right ? 'left' : 'right';
-              }
-            }
+          const costH0LeftH1Right =
+            this.computeSideAssignmentCost('left', h0, prior0, frameResult.poseLandmarks, safeTimestamp) +
+            this.computeSideAssignmentCost('right', h1, prior1, frameResult.poseLandmarks, safeTimestamp);
+          const costH0RightH1Left =
+            this.computeSideAssignmentCost('right', h0, prior0, frameResult.poseLandmarks, safeTimestamp) +
+            this.computeSideAssignmentCost('left', h1, prior1, frameResult.poseLandmarks, safeTimestamp);
 
-            if (!h0Side) {
-              const s0 = inferSide(h0, 0);
-              const s1 = inferSide(h1, 1);
-              if (s0 !== s1) {
-                h0Side = s0;
-              } else {
-                h0Side = (h0[0]?.x ?? 0.5) >= (h1[0]?.x ?? 0.5) ? 'left' : 'right';
-              }
-            }
-
-            assignHand(h0Side, h0);
-            assignHand(h0Side === 'left' ? 'right' : 'left', h1);
+          if (costH0LeftH1Right <= costH0RightH1Left) {
+            detectedLeft = h0;
+            detectedRight = h1;
+          } else {
+            detectedRight = h0;
+            detectedLeft = h1;
           }
         }
       }
+
+      // Smooth freshly detected hands or hold briefly across transient motion-blur dropouts
+      if (detectedLeft) {
+        const smoothed = this.leftHandSmoother.smooth(detectedLeft, safeTimestamp);
+        this.lastLeftHand = smoothed;
+        this.lastLeftSeenMs = safeTimestamp;
+        frameResult.leftHandLandmarks = smoothed;
+      } else if (this.lastLeftHand && safeTimestamp - this.lastLeftSeenMs <= HAND_HOLD_MS) {
+        frameResult.leftHandLandmarks = this.lastLeftHand;
+      } else {
+        this.lastLeftHand = null;
+        this.leftHandSmoother.reset();
+      }
+
+      if (detectedRight) {
+        const smoothed = this.rightHandSmoother.smooth(detectedRight, safeTimestamp);
+        this.lastRightHand = smoothed;
+        this.lastRightSeenMs = safeTimestamp;
+        frameResult.rightHandLandmarks = smoothed;
+      } else if (this.lastRightHand && safeTimestamp - this.lastRightSeenMs <= HAND_HOLD_MS) {
+        frameResult.rightHandLandmarks = this.lastRightHand;
+      } else {
+        this.lastRightHand = null;
+        this.rightHandSmoother.reset();
+      }
+
+      frameResult.isSigningActive = Boolean(
+        frameResult.leftHandLandmarks || frameResult.rightHandLandmarks
+      );
+      if (frameResult.isSigningActive && !frameResult.isPersonTracked) {
+        frameResult.isPersonTracked = true;
+        frameResult.confidence = 0.85;
+      }
+
+      inferenceSucceeded = true;
     } catch {
-      // Gracefully handle occasional frame skip
+      // Preserve last valid frame across transient MediaPipe frame errors instead of flashing empty
+      if (this.lastProcessedFrame) {
+        return {
+          ...this.lastProcessedFrame,
+          timestamp: safeTimestamp,
+          fps: this.currentTrackingFps,
+          trackerReady: true,
+          isNewVideoFrame: false,
+          delegate: this.activeDelegate,
+        };
+      }
     }
 
-    this.lastVideoTime = video.currentTime;
-    this.lastProcessedFrame = frameResult;
+    const tEnd = typeof performance !== 'undefined' ? performance.now() : timestamp;
+    const elapsedMs = Math.max(0, tEnd - tStart);
+    this.emaInferenceMs = this.emaInferenceMs * 0.8 + elapsedMs * 0.2;
+    this.lastInferenceWallMs = tEnd;
+
+    if (inferenceSucceeded) {
+      // Measure actual processed video tracking FPS (not idle rAF spins)
+      this.processedFrameCount += 1;
+      if (this.fpsWindowStart === 0) {
+        this.fpsWindowStart = tEnd;
+        if (this.currentTrackingFps === 0) {
+          this.currentTrackingFps = Math.max(1, Math.min(30, Math.round(1000 / Math.max(elapsedMs, 33.3))));
+        }
+      } else if (tEnd - this.fpsWindowStart >= 1000) {
+        this.currentTrackingFps = Math.max(
+          1,
+          Math.round((this.processedFrameCount * 1000) / (tEnd - this.fpsWindowStart))
+        );
+        this.processedFrameCount = 0;
+        this.fpsWindowStart = tEnd;
+      } else if (tEnd - this.fpsWindowStart >= 350 && this.processedFrameCount >= 2) {
+        this.currentTrackingFps = Math.max(
+          1,
+          Math.round((this.processedFrameCount * 1000) / (tEnd - this.fpsWindowStart))
+        );
+      }
+
+      frameResult.fps = this.currentTrackingFps;
+      this.lastVideoTime = video.currentTime;
+      this.lastProcessedFrame = frameResult;
+    }
 
     return frameResult;
   }
@@ -416,12 +741,10 @@ class NeuralVisionService {
   public generateSimulatedFrame(timeMs: number): TrackingFrame {
     const t = timeMs * 0.0022;
 
-    // Organic head gentle movement
     const headX = 0.5 + Math.sin(t * 0.7) * 0.02;
     const headY = 0.28 + Math.cos(t * 0.5) * 0.015;
     const headTilt = Math.sin(t * 0.9) * 4.5;
 
-    // Face landmarks simulation (Nose, Eyes, Mouth)
     const faceLandmarks: NormalizedPoint[] = [
       { x: headX, y: headY }, // Nose (0)
       { x: headX - 0.03, y: headY - 0.025 }, // Left eye
@@ -432,7 +755,6 @@ class NeuralVisionService {
       { x: headX + 0.02, y: headY + 0.04 }, // Mouth right
     ];
 
-    // Upper body shoulders and elbows
     const shoulderY = headY + 0.17;
     const poseLandmarks: NormalizedPoint[] = [
       ...faceLandmarks,
@@ -440,21 +762,20 @@ class NeuralVisionService {
       { x: 0, y: 0 },
       { x: 0, y: 0 },
       { x: 0, y: 0 },
-      // 11: Left Shoulder
-      { x: headX - 0.18, y: shoulderY },
-      // 12: Right Shoulder
-      { x: headX + 0.18, y: shoulderY },
-      // 13: Left Elbow
-      { x: headX - 0.24, y: shoulderY + 0.18 },
-      // 14: Right Elbow
-      { x: headX + 0.24, y: shoulderY + 0.18 },
-      // 15: Left Wrist
-      { x: headX - 0.14 + Math.sin(t * 1.8) * 0.08, y: shoulderY + 0.24 + Math.cos(t * 1.5) * 0.06 },
-      // 16: Right Wrist
-      { x: headX + 0.14 + Math.cos(t * 1.8) * 0.08, y: shoulderY + 0.24 + Math.sin(t * 1.5) * 0.06 },
+      { x: headX - 0.18, y: shoulderY }, // 11: Left Shoulder
+      { x: headX + 0.18, y: shoulderY }, // 12: Right Shoulder
+      { x: headX - 0.24, y: shoulderY + 0.18 }, // 13: Left Elbow
+      { x: headX + 0.24, y: shoulderY + 0.18 }, // 14: Right Elbow
+      {
+        x: headX - 0.14 + Math.sin(t * 1.8) * 0.08,
+        y: shoulderY + 0.24 + Math.cos(t * 1.5) * 0.06,
+      }, // 15: Left Wrist
+      {
+        x: headX + 0.14 + Math.cos(t * 1.8) * 0.08,
+        y: shoulderY + 0.24 + Math.sin(t * 1.5) * 0.06,
+      }, // 16: Right Wrist
     ];
 
-    // Generate 21 hand joints for right hand
     const rightWrist = poseLandmarks[16];
     const rightHandLandmarks: NormalizedPoint[] = [];
     for (let i = 0; i < 21; i++) {
@@ -468,7 +789,6 @@ class NeuralVisionService {
       });
     }
 
-    // Generate 21 hand joints for left hand
     const leftWrist = poseLandmarks[15];
     const leftHandLandmarks: NormalizedPoint[] = [];
     for (let i = 0; i < 21; i++) {
@@ -499,11 +819,12 @@ class NeuralVisionService {
       isSigningActive: true,
       confidence: 0.98,
       fps: 60,
+      delegate: 'GPU',
     };
   }
 
   /**
-   * Renders the glowing Holographic Neural Tracking HUD onto Canvas
+   * Renders the batched Holographic Neural Tracking HUD onto Canvas with low main-thread overhead.
    */
   public renderHUD(
     ctx: CanvasRenderingContext2D,
@@ -532,30 +853,33 @@ class NeuralVisionService {
 
     ctx.save();
 
-    // Mirror horizontally for selfie webcam view if needed
     if (mirror) {
       ctx.translate(width, 0);
       ctx.scale(-1, 1);
     }
 
-    const toScreen = (p: NormalizedPoint) => ({
-      x: offsetX + p.x * renderedWidth,
-      y: offsetY + p.y * renderedHeight,
-    });
+    const toX = (x: number) => offsetX + x * renderedWidth;
+    const toY = (y: number) => offsetY + y * renderedHeight;
 
-    // 1. DRAW SIGNING SPACE BOUNDING CAGE (Chest & Shoulder Region)
+    // 1. SIGNING SPACE BOUNDING CAGE (Chest & Shoulder Region)
     if (frame.poseLandmarks.length >= 13) {
       const leftShoulder = frame.poseLandmarks[11];
       const rightShoulder = frame.poseLandmarks[12];
-      if (leftShoulder && rightShoulder) {
-        const sL = toScreen(leftShoulder);
-        const sR = toScreen(rightShoulder);
-        const cageWidth = Math.abs(sR.x - sL.x) * 1.85;
+      if (
+        leftShoulder &&
+        rightShoulder &&
+        (leftShoulder.visibility ?? 1) > 0.25 &&
+        (rightShoulder.visibility ?? 1) > 0.25
+      ) {
+        const sLx = toX(leftShoulder.x);
+        const sLy = toY(leftShoulder.y);
+        const sRx = toX(rightShoulder.x);
+        const sRy = toY(rightShoulder.y);
+        const cageWidth = Math.abs(sRx - sLx) * 1.85;
         const cageHeight = cageWidth * 1.15;
-        const cageCenterX = (sL.x + sR.x) / 2;
-        const cageTopY = Math.min(sL.y, sR.y) - cageHeight * 0.25;
+        const cageCenterX = (sLx + sRx) / 2;
+        const cageTopY = Math.min(sLy, sRy) - cageHeight * 0.25;
 
-        // Draw futuristic signing zone boundary
         ctx.strokeStyle = 'rgba(6, 182, 212, 0.22)';
         ctx.lineWidth = 1.5;
         ctx.setLineDash([4, 4]);
@@ -564,83 +888,60 @@ class NeuralVisionService {
       }
     }
 
-    // 2. DRAW UPPER BODY SKELETON (Arms, Shoulders)
+    // 2. UPPER BODY SKELETON (Batched single stroke)
     if (frame.poseLandmarks.length > 0) {
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
-      ctx.lineWidth = 2.5;
-      ctx.shadowColor = '#00f2fe';
-      ctx.shadowBlur = 8;
-
-      UPPER_BODY_CONNECTIONS.forEach(([startIdx, endIdx]) => {
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.6)';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      for (const [startIdx, endIdx] of UPPER_BODY_CONNECTIONS) {
         const start = frame.poseLandmarks[startIdx];
         const end = frame.poseLandmarks[endIdx];
-        if (start && end && (start.visibility ?? 1) > 0.4 && (end.visibility ?? 1) > 0.4) {
-          const s = toScreen(start);
-          const e = toScreen(end);
-          ctx.beginPath();
-          ctx.moveTo(s.x, s.y);
-          ctx.lineTo(e.x, e.y);
-          ctx.stroke();
+        if (start && end && (start.visibility ?? 1) > 0.35 && (end.visibility ?? 1) > 0.35) {
+          ctx.moveTo(toX(start.x), toY(start.y));
+          ctx.lineTo(toX(end.x), toY(end.y));
         }
-      });
-      ctx.shadowBlur = 0;
+      }
+      ctx.stroke();
     }
 
-    // 3. DRAW HIGH-TECH BIOMETRIC FACE & HEAD RETICLE
+    // 3. BIOMETRIC FACE & HEAD RETICLE (Batched corners)
     if (frame.faceBox) {
-      const box = {
-        x: offsetX + frame.faceBox.x * renderedWidth,
-        y: offsetY + frame.faceBox.y * renderedHeight,
-        w: frame.faceBox.width * renderedWidth,
-        h: frame.faceBox.height * renderedHeight,
-      };
+      const bx = offsetX + frame.faceBox.x * renderedWidth;
+      const by = offsetY + frame.faceBox.y * renderedHeight;
+      const bw = frame.faceBox.width * renderedWidth;
+      const bh = frame.faceBox.height * renderedHeight;
+      const bracket = Math.min(22, bw * 0.2);
 
-      // Cybernetic Corner Brackets on Head
       ctx.strokeStyle = '#00f2fe';
-      ctx.lineWidth = 2.5;
-      ctx.shadowColor = '#00f2fe';
-      ctx.shadowBlur = 10;
-
-      const bracket = Math.min(22, box.w * 0.2);
-
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
       // Top-Left
-      ctx.beginPath();
-      ctx.moveTo(box.x, box.y + bracket);
-      ctx.lineTo(box.x, box.y);
-      ctx.lineTo(box.x + bracket, box.y);
-      ctx.stroke();
-
+      ctx.moveTo(bx, by + bracket);
+      ctx.lineTo(bx, by);
+      ctx.lineTo(bx + bracket, by);
       // Top-Right
-      ctx.beginPath();
-      ctx.moveTo(box.x + box.w - bracket, box.y);
-      ctx.lineTo(box.x + box.w, box.y);
-      ctx.lineTo(box.x + box.w, box.y + bracket);
-      ctx.stroke();
-
+      ctx.moveTo(bx + bw - bracket, by);
+      ctx.lineTo(bx + bw, by);
+      ctx.lineTo(bx + bw, by + bracket);
       // Bottom-Left
-      ctx.beginPath();
-      ctx.moveTo(box.x, box.y + box.h - bracket);
-      ctx.lineTo(box.x, box.y + box.h);
-      ctx.lineTo(box.x + bracket, box.y + box.h);
-      ctx.stroke();
-
+      ctx.moveTo(bx, by + bh - bracket);
+      ctx.lineTo(bx, by + bh);
+      ctx.lineTo(bx + bracket, by + bh);
       // Bottom-Right
-      ctx.beginPath();
-      ctx.moveTo(box.x + box.w - bracket, box.y + box.h);
-      ctx.lineTo(box.x + box.w, box.y + box.h);
-      ctx.lineTo(box.x + box.w, box.y + box.h - bracket);
+      ctx.moveTo(bx + bw - bracket, by + bh);
+      ctx.lineTo(bx + bw, by + bh);
+      ctx.lineTo(bx + bw, by + bh - bracket);
       ctx.stroke();
 
-      // Elliptical facial contour halo
-      ctx.strokeStyle = 'rgba(0, 242, 254, 0.35)';
+      ctx.strokeStyle = 'rgba(0, 242, 254, 0.32)';
       ctx.lineWidth = 1;
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
       ctx.ellipse(
-        box.x + box.w / 2,
-        box.y + box.h / 2,
-        box.w / 2.2,
-        box.h / 2,
+        bx + bw / 2,
+        by + bh / 2,
+        bw / 2.2,
+        bh / 2,
         (frame.headTiltAngle * Math.PI) / 180,
         0,
         Math.PI * 2
@@ -648,23 +949,21 @@ class NeuralVisionService {
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Draw Key Facial Landmark Nodes (Eyes, Nose, Mouth)
       if (frame.faceLandmarks.length > 0) {
         ctx.fillStyle = '#34d399';
-        ctx.shadowColor = '#34d399';
-        ctx.shadowBlur = 6;
-        frame.faceLandmarks.forEach((point) => {
-          const pt = toScreen(point);
-          ctx.beginPath();
-          ctx.arc(pt.x, pt.y, 2.5, 0, Math.PI * 2);
-          ctx.fill();
-        });
+        ctx.beginPath();
+        for (const point of frame.faceLandmarks) {
+          if ((point.visibility ?? 1) < 0.25) continue;
+          const px = toX(point.x);
+          const py = toY(point.y);
+          ctx.moveTo(px + 2.2, py);
+          ctx.arc(px, py, 2.2, 0, Math.PI * 2);
+        }
+        ctx.fill();
       }
-
-      ctx.shadowBlur = 0;
     }
 
-    // 4. DRAW 21-JOINT HIGH-PRECISION HANDS SKELETON
+    // 4. 21-JOINT HIGH-PRECISION HANDS SKELETON (Batched per hand — zero shadowBlur stalls)
     const drawHand = (
       landmarks: NormalizedPoint[] | null,
       primaryColor: string,
@@ -672,88 +971,83 @@ class NeuralVisionService {
     ) => {
       if (!landmarks || landmarks.length < 21) return;
 
-      // Draw Bones / Connections
+      // Single batched path for all 21 bones
       ctx.strokeStyle = primaryColor;
-      ctx.lineWidth = 2.2;
-      ctx.shadowColor = primaryColor;
-      ctx.shadowBlur = 8;
+      ctx.lineWidth = 2.4;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (const [startIdx, endIdx] of HAND_CONNECTIONS) {
+        const s = landmarks[startIdx];
+        const e = landmarks[endIdx];
+        ctx.moveTo(toX(s.x), toY(s.y));
+        ctx.lineTo(toX(e.x), toY(e.y));
+      }
+      ctx.stroke();
 
-      HAND_CONNECTIONS.forEach(([startIdx, endIdx]) => {
-        const s = toScreen(landmarks[startIdx]);
-        const e = toScreen(landmarks[endIdx]);
-        ctx.beginPath();
-        ctx.moveTo(s.x, s.y);
-        ctx.lineTo(e.x, e.y);
-        ctx.stroke();
-      });
+      // Batched intermediate joints
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      for (let idx = 0; idx < 21; idx++) {
+        if (idx === 4 || idx === 8 || idx === 12 || idx === 16 || idx === 20) continue;
+        const px = toX(landmarks[idx].x);
+        const py = toY(landmarks[idx].y);
+        ctx.moveTo(px + 2.3, py);
+        ctx.arc(px, py, 2.3, 0, Math.PI * 2);
+      }
+      ctx.fill();
 
-      // Draw Joint Nodes
-      landmarks.forEach((p, idx) => {
-        const pt = toScreen(p);
-        const isTip = [4, 8, 12, 16, 20].includes(idx); // Fingertip indices
+      // Batched glowing fingertips + outer rings
+      ctx.fillStyle = tipColor;
+      ctx.beginPath();
+      for (const tipIdx of [4, 8, 12, 16, 20]) {
+        const px = toX(landmarks[tipIdx].x);
+        const py = toY(landmarks[tipIdx].y);
+        ctx.moveTo(px + 4.2, py);
+        ctx.arc(px, py, 4.2, 0, Math.PI * 2);
+      }
+      ctx.fill();
 
-        if (isTip) {
-          // Glowing Fingertip Pulses
-          ctx.fillStyle = tipColor;
-          ctx.shadowColor = tipColor;
-          ctx.shadowBlur = 12;
-          ctx.beginPath();
-          ctx.arc(pt.x, pt.y, 4.5, 0, Math.PI * 2);
-          ctx.fill();
-
-          // Outer sonic ring
-          ctx.strokeStyle = tipColor;
-          ctx.lineWidth = 1.2;
-          ctx.beginPath();
-          ctx.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
-          ctx.stroke();
-        } else {
-          // Intermediate joint node
-          ctx.fillStyle = '#ffffff';
-          ctx.shadowBlur = 4;
-          ctx.beginPath();
-          ctx.arc(pt.x, pt.y, 2.2, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      });
-
-      ctx.shadowBlur = 0;
+      ctx.strokeStyle = tipColor;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      for (const tipIdx of [4, 8, 12, 16, 20]) {
+        const px = toX(landmarks[tipIdx].x);
+        const py = toY(landmarks[tipIdx].y);
+        ctx.moveTo(px + 6.8, py);
+        ctx.arc(px, py, 6.8, 0, Math.PI * 2);
+      }
+      ctx.stroke();
     };
 
-    // Draw Left Hand (Purple/Cyan Neon)
-    drawHand(frame.leftHandLandmarks, 'rgba(168, 85, 247, 0.85)', '#38bdf8');
-
-    // Draw Right Hand (Cyan/Emerald Neon)
-    drawHand(frame.rightHandLandmarks, 'rgba(6, 182, 212, 0.85)', '#10b981');
+    drawHand(frame.leftHandLandmarks, 'rgba(168, 85, 247, 0.9)', '#38bdf8');
+    drawHand(frame.rightHandLandmarks, 'rgba(6, 182, 212, 0.9)', '#10b981');
 
     ctx.restore();
 
-    // 5. DRAW HUD TELEMETRY DATA (Unmirrored for crisp readable text)
+    // 5. HUD TELEMETRY DATA (Unmirrored for crisp readable text)
     ctx.save();
     ctx.font = '10px monospace';
     ctx.fillStyle = '#00f2fe';
-    ctx.shadowColor = '#00f2fe';
-    ctx.shadowBlur = 4;
 
-    // Head telemetry tag
     if (frame.faceBox) {
-      const box = {
-        x: mirror
-          ? width - (offsetX + (frame.faceBox.x + frame.faceBox.width) * renderedWidth)
-          : offsetX + frame.faceBox.x * renderedWidth,
-        y: offsetY + frame.faceBox.y * renderedHeight,
-      };
-      ctx.fillText(`HEAD: ${frame.headTiltAngle}° TILT`, box.x, Math.max(16, box.y - 8));
+      const tagX = mirror
+        ? width - (offsetX + (frame.faceBox.x + frame.faceBox.width) * renderedWidth)
+        : offsetX + frame.faceBox.x * renderedWidth;
+      const tagY = offsetY + frame.faceBox.y * renderedHeight;
+      ctx.fillText(`HEAD: ${frame.headTiltAngle}° TILT`, tagX, Math.max(16, tagY - 8));
     }
 
-    // Top Right Diagnostics
     ctx.textAlign = 'right';
-    ctx.fillText(`${frame.fps} FPS • NEURAL GPU`, width - 12, 22);
+    const engineTag = frame.delegate === 'CPU' ? 'NEURAL CPU' : 'NEURAL GPU';
+    const fpsText = frame.fps > 0 ? `${frame.fps} FPS` : '-- FPS';
+    ctx.fillText(`${fpsText} • ${engineTag}`, width - 12, 22);
 
     const handsActive =
       (frame.leftHandLandmarks ? 1 : 0) + (frame.rightHandLandmarks ? 1 : 0);
     ctx.fillText(
-      handsActive > 0 ? `HANDS: ${handsActive} ACTIVE (42 JOINTS)` : 'HANDS: SEARCHING',
+      handsActive > 0
+        ? `HANDS: ${handsActive} ACTIVE (${handsActive * 21} JOINTS)`
+        : 'HANDS: SEARCHING',
       width - 12,
       36
     );

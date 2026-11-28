@@ -350,6 +350,7 @@ export function InterpretScreen() {
     } else {
       liveHandsVisibleRef.current = false;
       setLiveHandsVisible(false);
+      setDemoStep('ready');
     }
   }, []);
 
