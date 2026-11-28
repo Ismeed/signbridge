@@ -137,7 +137,10 @@ export async function POST(req: NextRequest) {
 
   const apiKey = getGeminiApiKey();
   if (!apiKey) {
-    return NextResponse.json({ error: 'GEMINI_API_KEY is not configured' }, { status: 500 });
+    return NextResponse.json(
+      { configured: false, error: 'GEMINI_API_KEY is not configured' },
+      { status: 503 }
+    );
   }
 
   const prompt = `You are a translator for SignBridge AI, a Nigerian Sign Language assistive communication app.

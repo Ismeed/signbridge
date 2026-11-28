@@ -317,6 +317,34 @@ class NeuralVisionService {
           ? [LOCAL_WASM_PATH, CDN_WASM_PATH]
           : [CDN_WASM_PATH];
 
+        const hasHardwareWebGL = (): boolean => {
+          try {
+            const canvas = document.createElement('canvas');
+            const gl =
+              canvas.getContext('webgl2', { failIfMajorPerformanceCaveat: true }) ??
+              canvas.getContext('webgl', { failIfMajorPerformanceCaveat: true });
+            if (!gl) return false;
+            const debugInfo = gl.getExtension('WEBGL_debug_renderer_info');
+            const renderer = String(
+              debugInfo
+                ? gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL)
+                : gl.getParameter(gl.RENDERER)
+            );
+            const loseExt = gl.getExtension('WEBGL_lose_context');
+            loseExt?.loseContext();
+            if (/swiftshader|llvmpipe|lavapipe|software|basic render/i.test(renderer)) {
+              return false;
+            }
+            return true;
+          } catch {
+            return false;
+          }
+        };
+
+        const preferredDelegates: Array<'GPU' | 'CPU'> = hasHardwareWebGL()
+          ? ['GPU', 'CPU']
+          : ['CPU'];
+
         const createLandmarkerWithFallback = async <T>(
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           createFn: (vision: any, opts: Record<string, unknown>) => Promise<T>,
@@ -336,10 +364,9 @@ class NeuralVisionService {
             }
 
             const modelPaths = [localModelPath, cdnModelPath];
-            const delegates: Array<'GPU' | 'CPU'> = ['GPU', 'CPU'];
 
             for (const modelPath of modelPaths) {
-              for (const delegate of delegates) {
+              for (const delegate of preferredDelegates) {
                 try {
                   const instance = await createFn(vision, {
                     baseOptions: { modelAssetPath: modelPath, delegate },
