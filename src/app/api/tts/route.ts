@@ -156,7 +156,10 @@ export async function POST(req: NextRequest) {
 
   const apiKey = getGeminiApiKey();
   if (!apiKey) {
-    return NextResponse.json({ error: 'GEMINI_API_KEY is not configured' }, { status: 500 });
+    return NextResponse.json(
+      { configured: false, error: 'GEMINI_API_KEY is not configured' },
+      { status: 503 }
+    );
   }
 
   const models = buildModelChain(TTS_MODELS, process.env.GEMINI_TTS_MODEL);

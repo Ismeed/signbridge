@@ -70,6 +70,7 @@ export class SpeechService {
   private static isAudioUnlocked = false;
   private static isSpeakingAudio = false;
   private static playbackSeq = 0;
+  private static serverTtsDisabled = false;
   private static audioCache = new Map<string, string>();
 
   private static getOrCreateAudioElement(): HTMLAudioElement {
@@ -354,7 +355,11 @@ export class SpeechService {
       return playAudioUrl(cachedUrl);
     }
 
-    // 3. Request Gemini Neural TTS audio from our backend route
+    // 3. Request Gemini Neural TTS audio from our backend route (unless unconfigured this session)
+    if (SpeechService.serverTtsDisabled) {
+      return fallbackToBrowser();
+    }
+
     try {
       const response = await fetch('/api/tts', {
         method: 'POST',
@@ -367,7 +372,9 @@ export class SpeechService {
       }
 
       if (!response.ok) {
-        console.warn('Server TTS returned non-200, falling back to browser synthesis.');
+        if (response.status === 503) {
+          SpeechService.serverTtsDisabled = true;
+        }
         return fallbackToBrowser();
       }
 
