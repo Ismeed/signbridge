@@ -91,37 +91,49 @@ export function CameraViewport({
     handsCount: number;
   }>({
     isPersonTracked: false,
-    fps: 60,
+    fps: 0,
     handsCount: 0,
   });
 
   const lastTelemetryUpdateRef = useRef<number>(0);
   const lastPersonTrackedRef = useRef<boolean>(false);
+  const cameraRequestSeqRef = useRef<number>(0);
+  const isMountedRef = useRef<boolean>(true);
 
-  const [dimensions, setDimensions] = useState<{ width: number; height: number }>({
+  const dimensionsRef = useRef<{ width: number; height: number; dpr: number }>({
     width: 0,
     height: 0,
+    dpr: 1,
   });
-  const dimensionsRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
-  useEffect(() => {
-    dimensionsRef.current = dimensions;
-  }, [dimensions]);
 
-  // Match canvas resolution to container dimensions
+  // Match canvas backing resolution (DPR-aware) to container dimensions synchronously
   useEffect(() => {
     if (!containerRef.current) return;
+    const syncCanvasSize = (rawWidth: number, rawHeight: number) => {
+      if (rawWidth <= 0 || rawHeight <= 0) return;
+      const w = Math.round(rawWidth);
+      const h = Math.round(rawHeight);
+      const dpr = Math.min(
+        typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+        2
+      );
+      dimensionsRef.current = { width: w, height: h, dpr };
+      if (canvasRef.current) {
+        const targetW = Math.round(w * dpr);
+        const targetH = Math.round(h * dpr);
+        if (canvasRef.current.width !== targetW || canvasRef.current.height !== targetH) {
+          canvasRef.current.width = targetW;
+          canvasRef.current.height = targetH;
+        }
+      }
+    };
+
+    const rect = containerRef.current.getBoundingClientRect();
+    syncCanvasSize(rect.width, rect.height);
+
     const observer = new ResizeObserver((entries) => {
       for (const entry of entries) {
-        const { width, height } = entry.contentRect;
-        if (width > 0 && height > 0) {
-          const w = Math.round(width);
-          const h = Math.round(height);
-          setDimensions({ width: w, height: h });
-          if (canvasRef.current) {
-            canvasRef.current.width = w;
-            canvasRef.current.height = h;
-          }
-        }
+        syncCanvasSize(entry.contentRect.width, entry.contentRect.height);
       }
     });
     observer.observe(containerRef.current);
@@ -148,22 +160,30 @@ export function CameraViewport({
   }, []);
 
   const stopCamera = useCallback(() => {
+    cameraRequestSeqRef.current += 1;
+    cameraActiveRef.current = false;
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
     }
     if (videoRef.current) {
+      videoRef.current.onloadedmetadata = null;
       videoRef.current.srcObject = null;
     }
-    cameraActiveRef.current = false;
+    neuralVision.resetTracking();
+    lastPersonTrackedRef.current = false;
     setCameraActive(false);
+    setTelemetry({ isPersonTracked: false, fps: 0, handsCount: 0 });
     if (onCameraToggleRef.current) onCameraToggleRef.current(false);
     if (onPersonDetectRef.current) onPersonDetectRef.current(false);
   }, []);
 
   // Clean up hardware stream on unmount
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
+      cameraRequestSeqRef.current += 1;
       if (animFrameRef.current !== null) {
         cancelAnimationFrame(animFrameRef.current);
         animFrameRef.current = null;
@@ -172,6 +192,7 @@ export function CameraViewport({
         streamRef.current.getTracks().forEach((track) => track.stop());
         streamRef.current = null;
       }
+      neuralVision.resetTracking();
     };
   }, []);
 
@@ -187,10 +208,14 @@ export function CameraViewport({
       return;
     }
 
+    const requestSeq = ++cameraRequestSeqRef.current;
+    cameraActiveRef.current = false;
+
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
     }
+    neuralVision.resetTracking();
 
     try {
       const constraints: MediaStreamConstraints = {
@@ -199,28 +224,47 @@ export function CameraViewport({
           facingMode: { ideal: targetFacing },
           width: { ideal: 640 },
           height: { ideal: 480 },
+          frameRate: { ideal: 30, max: 30 },
         },
       };
 
       const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      if (!isMountedRef.current || requestSeq !== cameraRequestSeqRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
       streamRef.current = stream;
 
       const video = videoRef.current;
       if (video) {
-        video.srcObject = stream;
-        video.onloadedmetadata = async () => {
+        const beginPlayback = async () => {
+          if (!isMountedRef.current || requestSeq !== cameraRequestSeqRef.current) return;
           try {
             await video.play();
+            if (!isMountedRef.current || requestSeq !== cameraRequestSeqRef.current) return;
             cameraActiveRef.current = true;
             setCameraActive(true);
             if (onCameraToggleRef.current) onCameraToggleRef.current(true);
           } catch (playErr: unknown) {
+            if (!isMountedRef.current || requestSeq !== cameraRequestSeqRef.current) return;
             const msg = playErr instanceof Error ? playErr.message : 'Playback error';
             setCameraError('Failed to start video: ' + msg);
           }
         };
+
+        video.onloadedmetadata = () => {
+          video.onloadedmetadata = null;
+          void beginPlayback();
+        };
+        video.srcObject = stream;
+        if (video.readyState >= 1) {
+          video.onloadedmetadata = null;
+          void beginPlayback();
+        }
       }
     } catch (err: unknown) {
+      if (!isMountedRef.current || requestSeq !== cameraRequestSeqRef.current) return;
       const errorObj = err as { name?: string; message?: string };
       if (errorObj.name === 'NotAllowedError' || errorObj.name === 'PermissionDeniedError') {
         setCameraError('Camera permission denied. Allow access in browser settings.');
@@ -246,6 +290,7 @@ export function CameraViewport({
 
   const switchFacingMode = () => {
     const nextMode = facingMode === 'user' ? 'environment' : 'user';
+    facingModeRef.current = nextMode;
     setFacingMode(nextMode);
     if (cameraActive) {
       startCamera(nextMode);
@@ -261,11 +306,12 @@ export function CameraViewport({
 
       const canvas = canvasRef.current;
       const video = videoRef.current;
-      const { width, height } = dimensionsRef.current;
+      const { width, height, dpr } = dimensionsRef.current;
 
       if (canvas && width > 0 && height > 0) {
         const ctx = canvas.getContext('2d');
         if (ctx) {
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
           let frame: TrackingFrame;
 
           if (
@@ -359,7 +405,7 @@ export function CameraViewport({
 
   const statusLabel = cameraActive
     ? !trackerReady
-      ? ENGLISH_STUDIO_LABELS['interpret.trackerLoading']
+      ? label('interpret.trackerLoading')
       : telemetry.isPersonTracked
       ? telemetry.handsCount > 0
         ? `${label('interpret.locked')} • ${telemetry.handsCount}H`
@@ -443,7 +489,7 @@ export function CameraViewport({
       <div className="absolute bottom-2.5 inset-x-2.5 flex items-center justify-between z-20">
         {cameraActive ? (
           <span className="px-2.5 py-1 rounded-full bg-black/60 backdrop-blur-md border border-white/10 text-[10px] font-mono text-slate-300">
-            {telemetry.fps} FPS
+            {telemetry.fps > 0 ? `${telemetry.fps} FPS` : '-- FPS'}
           </span>
         ) : (
           <span />
